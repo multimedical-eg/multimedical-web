@@ -261,12 +261,15 @@ async function getProof(id){if(MODE==='local')return LS.get('mm_proofs',{})[id]|
 function startLocal(){MODE='local';COLS.forEach(c=>S[c]=LS.get('mm_l_'+c,{}));READY=true;render()}
 function startCloud(db){DB=db;MODE='cloud';const got=new Set();
   const timer=setTimeout(()=>{SYNC.err='تعذّر الوصول للبيانات حالياً — المعروض قد لا يكون محدّثاً';READY=true;render()},10000);
-  COLS.forEach(c=>{let q=db.collection(c);if(c==='audit'||c==='notifs')q=q.orderBy('at','desc').limit(500);if(c==='trips'||c==='deliveries')q=q.where('date','>=',addDays(today(),-(+SET().historyDays||180)));
-    q.onSnapshot(snap=>{try{pushWatch(c,snap)}catch(e){}const m={};snap.docs.forEach(d=>{if(d.exists)m[d.id]=Object.assign({},d.data(),{id:d.id})});
+  const RETRY={};const sub=c=>{let q=db.collection(c);if(c==='audit'||c==='notifs')q=q.orderBy('at','desc').limit(500);if(c==='trips'||c==='deliveries')q=q.where('date','>=',addDays(today(),-(+SET().historyDays||180)));
+    PW.init[c]=false;
+    q.onSnapshot(snap=>{RETRY[c]=0;if(/إعادة الاتصال|انقطعت المزامنة/.test(SYNC.err||''))SYNC.err='';try{pushWatch(c,snap)}catch(e){}const m={};snap.docs.forEach(d=>{if(d.exists)m[d.id]=Object.assign({},d.data(),{id:d.id})});
       OUTBOX.filter(o=>o.col===c).forEach(o=>{m[o.obj.id]=o.merge&&m[o.obj.id]?deepMerge(m[o.obj.id],clean(o.obj)):o.obj});S[c]=m;
       if(!snap.metadata.fromCache){SYNC.last=Date.now();got.add(c);if(got.size>=COLS.length){clearTimeout(timer);if(/تعذّر الوصول/.test(SYNC.err))SYNC.err=''}}
       if(!READY){READY=true}schedRender()},
-    e=>{clearTimeout(timer);READY=true;SYNC.err=e&&e.code==='revoked'?'تم سحب صلاحية الوصول':'انقطعت المزامنة ('+(e&&e.code||'')+') — أعد فتح الصفحة';schedRender()})});
+    e=>{READY=true;RETRY[c]=(RETRY[c]||0)+1;const wait=Math.min(30000,2000*RETRY[c]);
+      SYNC.err=e&&e.code==='revoked'&&RETRY[c]>3?'تم سحب صلاحية الوصول — راجع مسؤول الحركة':'جاري إعادة الاتصال…';schedRender();setTimeout(()=>sub(c),wait)})};
+  COLS.forEach(sub);
   flushOutbox()}
 window.addEventListener('online',()=>{SYNC.online=true;flushOutbox();schedRender()});
 window.addEventListener('offline',()=>{SYNC.online=false;schedRender()});
@@ -1122,9 +1125,9 @@ async function bootApp(){render();
   try{firebase.initializeApp(FIREBASE_CONFIG);FDB=firebase.firestore();FDB.settings({ignoreUndefinedProperties:true,merge:true});try{await FDB.enablePersistence({synchronizeTabs:true})}catch(e){}
     const auth=firebase.auth();try{await auth.setPersistence(firebase.auth.Auth.Persistence.LOCAL)}catch(e){}
     let u=await new Promise(res=>{const un=auth.onAuthStateChanged(x=>{un();res(x)})});if(!u)u=(await auth.signInAnonymously()).user;
-    DEVICE={uid:u.uid};FDB.collection('devices').doc(u.uid).onSnapshot(s=>{const d=s.exists?s.data():null;DEVICE=Object.assign({uid:u.uid},d||{});
+    DEVICE={uid:u.uid};let devRetry=0;const devSub=()=>FDB.collection('devices').doc(u.uid).onSnapshot(s=>{devRetry=0;if(s.metadata&&s.metadata.fromCache&&!s.exists)return;const d=s.exists?s.data():null;DEVICE=Object.assign({uid:u.uid},d||{});
       if(!d){GATE='register';READY=true;render();return}if(!d.approved){GATE='pending';READY=true;render();return}
-      if(GATE!=='ok'){GATE='ok';startCloud(fsAdapter(FDB));setTimeout(()=>{pushPerm();pushInit()},3000)}else{pushSave();render()}},e=>{GATE='pending';READY=true;render()});
+      if(GATE!=='ok'){GATE='ok';startCloud(fsAdapter(FDB));setTimeout(()=>{pushPerm();pushInit()},3000)}else{pushSave();render()}},e=>{devRetry++;if(GATE==='loading'&&devRetry>3){GATE='error';SYNC.err='تعذّر الاتصال بالسيرفر';READY=true;render()}setTimeout(devSub,Math.min(30000,2000*devRetry))});devSub();
   }catch(e){GATE='error';SYNC.err=String(e&&e.message||e);READY=true;render()}}
 function vGate(){const box=(h)=>`<div class="lmain" style="min-height:100vh"><div class="lbox" style="text-align:center"><div class="mark" style="margin:0 auto 12px;border:1px solid var(--line)">${LOGO}</div>${h}</div></div>`;
   if(GATE==='noconfig')return box(`<h2>التطبيق محتاج إعداد</h2><p class="mut">لم يتم ربط التطبيق بقاعدة البيانات بعد (ملف config.js). راجع دليل الإعداد.</p>`);
